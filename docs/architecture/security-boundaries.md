@@ -84,8 +84,10 @@
 
 ## CI 边界
 
-- CI 使用 `macos-15` 与 `windows-2025` 原生 runner、Node 24、固定 pnpm 10.15.0 和 `rust-toolchain.toml` 中的 Rust 1.97.1。
-- `GITHUB_TOKEN` 只具有 `contents: read`；workflow 不读取仓库 secrets，不执行签名、notarization、发布或部署。
+- CI 与 Release 均使用 `macos-15` 与 `windows-2025` 原生 runner、Node 24、固定 pnpm 10.15.0 和 `rust-toolchain.toml` 中的 Rust 1.97.1。
+- `ci.yml` 的 `GITHUB_TOKEN` 只具有 `contents: read`，不读取仓库 secrets，不执行签名、notarization、发布或部署。
+- `release.yml` 只由 `vX.Y.Z` 标签推送或对已存在标签的手动触发运行；build matrix 保持 `contents: read`，仅 publish job 获得 `contents: write`，用于创建或更新 GitHub Release 并上传安装包与 SHA-256 校验和。
+- Release workflow 不读取仓库 secrets；发布步骤只使用 GitHub 自动提供的 `GITHUB_TOKEN` 创建 Release。当前安装包未签名、未公证，不得把该 Token 或平台签名凭据写入构建产物、缓存或日志。
 - 缓存键绑定 `pnpm-lock.yaml`、`Cargo.lock` 与 `rust-toolchain.toml`，并按操作系统与架构隔离。
 - 缓存只包含 pnpm store 与 Cargo registry/git checkout；不缓存 `node_modules`、应用数据目录、系统凭据库、`.env`、签名证书或打包密钥。
 

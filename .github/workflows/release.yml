@@ -1,0 +1,191 @@
+name: Harbor Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing release tag to build and publish (e.g. v0.1.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+
+concurrency:
+  group: harbor-release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build ${{ matrix.label }}
+    runs-on: ${{ matrix.platform }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: macOS Apple Silicon
+            platform: macos-15
+            target: aarch64-apple-darwin
+            bundles: dmg
+            artifact: harbor-macos-arm64
+          - label: macOS Intel
+            platform: macos-15
+            target: x86_64-apple-darwin
+            bundles: dmg
+            artifact: harbor-macos-x64
+          - label: Windows x64
+            platform: windows-2025
+            target: x86_64-pc-windows-msvc
+            bundles: nsis,msi
+            artifact: harbor-windows-x64
+
+    steps:
+      - name: Checkout release tag
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.tag || github.ref_name }}
+          persist-credentials: false
+
+      - name: Set up Node.js 24
+        uses: actions/setup-node@v7
+        with:
+          node-version-file: .nvmrc
+          package-manager-cache: false
+
+      - name: Activate pinned pnpm with Corepack
+        shell: bash
+        run: |
+          corepack enable
+          corepack install --global pnpm@10.15.0
+          pnpm --version
+
+      - name: Select pinned Rust toolchain
+        shell: bash
+        run: |
+          rustup show active-toolchain
+          rustc --version
+
+      - name: Install dependencies
+        shell: bash
+        run: pnpm install --frozen-lockfile
+
+      - name: Verify tag matches application version
+        shell: bash
+        run: node scripts/release-notes.mjs verify "$RELEASE_TAG"
+
+      - name: Build Tauri installers
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          BUNDLES: ${{ matrix.bundles }}
+        run: |
+          pnpm tauri build \
+            --config src-tauri/tauri.release.conf.json \
+            --target "$TARGET" \
+            --bundles "$BUNDLES"
+
+      - name: Upload installers
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.artifact }}
+          path: target/${{ matrix.target }}/release/bundle/
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout release tag
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.tag || github.ref_name }}
+          persist-credentials: false
+
+      - name: Set up Node.js 24
+        uses: actions/setup-node@v7
+        with:
+          node-version-file: .nvmrc
+          package-manager-cache: false
+
+      - name: Verify tag matches application version
+        shell: bash
+        run: node scripts/release-notes.mjs verify "$RELEASE_TAG"
+
+      - name: Download installers
+        uses: actions/download-artifact@v8
+        with:
+          pattern: harbor-*
+          path: release-assets
+          merge-multiple: true
+
+      - name: Prepare release assets
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          mkdir -p release
+          mapfile -d '' installers < <(
+            find release-assets -type f \
+              \( -iname '*.dmg' -o -iname '*.msi' -o -iname '*.exe' \) \
+              -print0 | sort -z
+          )
+
+          for file in "${installers[@]}"; do
+            name="$(basename "$file")"
+            if [[ -e "release/$name" ]]; then
+              echo "duplicate release asset: $name" >&2
+              exit 1
+            fi
+            cp "$file" "release/$name"
+          done
+
+          dmg_count="$(find release -maxdepth 1 -name '*.dmg' | wc -l | tr -d ' ')"
+          msi_count="$(find release -maxdepth 1 -name '*.msi' | wc -l | tr -d ' ')"
+          exe_count="$(find release -maxdepth 1 -name '*.exe' | wc -l | tr -d ' ')"
+
+          if [[ "$dmg_count" -ne 2 || "$msi_count" -ne 1 || "$exe_count" -ne 1 ]]; then
+            echo "unexpected installer count: dmg=$dmg_count msi=$msi_count exe=$exe_count" >&2
+            exit 1
+          fi
+
+          (
+            cd release
+            sha256sum -- *.dmg *.msi *.exe > SHA256SUMS.txt
+          )
+
+          ls -lh release
+
+      - name: Generate release notes
+        shell: bash
+        run: node scripts/release-notes.mjs notes "$RELEASE_TAG" release-notes.md
+
+      - name: Create or update GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release edit "$RELEASE_TAG" \
+              --title "Harbor $RELEASE_TAG" \
+              --notes-file release-notes.md
+            gh release upload "$RELEASE_TAG" release/* --clobber
+          else
+            gh release create "$RELEASE_TAG" release/* \
+              --verify-tag \
+              --title "Harbor $RELEASE_TAG" \
+              --notes-file release-notes.md
+          fi

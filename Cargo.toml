@@ -7,7 +7,7 @@ debug = 1
 
 [workspace.package]
 edition = "2024"
-license = "UNLICENSED"
+license = "MIT"
 
 [workspace.dependencies]
 async-trait = "0.1.91"
